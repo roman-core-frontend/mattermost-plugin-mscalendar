@@ -31,10 +31,11 @@ func NewSettingsPanel(bot bot.Bot, panelStore settingspanel.PanelStore, settingS
 	settings = append(settings, settingspanel.NewOptionSetting(
 		store.UpdateStatusFromOptionsSettingID,
 		"Update Status",
-		"Do you want to update your status on Mattermost when you are in a meeting?",
+		"Do you want to update your status on Mattermost when you are in a meeting? "+
+			"\"Only for status rules\" changes it only for the events the admin set a status for, e.g. out of office.",
 		"",
-		store.NotSetStatusOption,
-		[]string{store.AwayStatusOption, store.DNDStatusOption, store.NotSetStatusOption},
+		store.RulesOnlyStatusOption,
+		[]string{store.AwayStatusOption, store.DNDStatusOption, store.RulesOnlyStatusOption, store.NotSetStatusOption},
 		settingStore,
 	))
 	settings = append(settings, settingspanel.NewBoolSetting(

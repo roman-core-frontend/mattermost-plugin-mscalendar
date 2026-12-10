@@ -104,9 +104,14 @@ func (user *User) DefaultBusyStatus() string {
 
 // IsPluginBusyStatus reports whether the status is the one the plugin set for the current busy period.
 // Users synced before BusyStatus was stored fall back to the status from their settings.
+// Without a status chosen in the settings there is nothing to fall back to: a status the plugin did not store
+// (e.g. a confirmation the user ignored) was set by the user.
 func (user *User) IsPluginBusyStatus(status string) bool {
 	busyStatus := user.BusyStatus
 	if busyStatus == "" {
+		if !user.IsConfiguredForStatusUpdates() {
+			return false
+		}
 		busyStatus = user.DefaultBusyStatus()
 	}
 	return status == busyStatus
@@ -145,6 +150,9 @@ const (
 	AwayStatusOption   = "Away"
 	DNDStatusOption    = "Do Not Disturb"
 	NotSetStatusOption = "Don't set status for me"
+	// RulesOnlyStatusOption changes the status only for the events matched by a status rule with a status.
+	// It is also what users who never chose get, since the welcome flow does not ask.
+	RulesOnlyStatusOption = "Only for status rules"
 )
 
 func (settings Settings) String() string {
@@ -587,10 +595,17 @@ func (user *User) IsConfiguredForStatusUpdates() bool {
 	return false
 }
 
-// HasChosenStatusUpdates reports whether the user chose in the settings how to update their status
-// (Away, Do Not Disturb or don't set). The welcome flow does not ask it, so most users never choose.
-func (user *User) HasChosenStatusUpdates() bool {
-	return user.Settings.UpdateStatusFromOptions != "" || user.Settings.UpdateStatus
+// IsConfiguredForRuleStatusUpdates reports whether only the status rules change the user's status:
+// the user chose it, or never chose, since the welcome flow does not ask. Settings from older versions
+// cannot tell "never chose" from "chose not to update" (both are UpdateStatus=false), so they count as never chose.
+func (user *User) IsConfiguredForRuleStatusUpdates() bool {
+	switch user.Settings.UpdateStatusFromOptions {
+	case RulesOnlyStatusOption:
+		return true
+	case "":
+		return !user.Settings.UpdateStatus
+	}
+	return false
 }
 
 func (user *User) IsConfiguredForCustomStatusUpdates() bool {

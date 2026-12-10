@@ -760,14 +760,53 @@ func TestStatusRulesForUserWithoutStatusSetting(t *testing.T) {
 	t.Run("rules without a status do not change it", func(t *testing.T) {
 		emojiOnly, err := config.ParseStatusRules(`[{"event_type": "outOfOffice", "emoji": "palm_tree"}]`)
 		require.NoError(t, err)
-		m := &mscalendar{Env: Env{Config: &config.Config{StoredConfig: config.StoredConfig{ParsedStatusRules: emojiOnly}}}}
-		assert.False(t, m.updatesStatus(newUser(store.Settings{})))
+		assert.False(t, updatesStatus(newUser(store.Settings{}), emojiOnly))
+	})
+
+	t.Run("the rules-only option chosen in the settings sets the status of the rule", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.RulesOnlyStatusOption})
+		assert.Equal(t, []string{model.StatusDnd}, syncStatusOnce(t, rules, user, model.StatusOnline, ooo(), meeting()))
+	})
+
+	t.Run("turning status updates off during the event still brings the previous status back", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption})
+		user.BusyStatus = model.StatusDnd
+		user.LastStatus = model.StatusAway
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Equal(t, []string{model.StatusAway}, syncStatusOnce(t, rules, user, model.StatusDnd, ooo()))
+	})
+
+	t.Run("a busy status left without active events is cleared", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption})
+		user.BusyStatus = model.StatusDnd
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusDnd))
+		assert.Empty(t, user.BusyStatus)
+		assert.False(t, updatesStatus(user, rules), "the user is no longer synced")
+	})
+
+	t.Run("a status set manually after an ignored confirmation is left alone", func(t *testing.T) {
+		// The confirmation was not answered, so the plugin did not store a busy status.
+		user := newUser(store.Settings{GetConfirmation: true})
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusDnd))
 	})
 }
 
-func TestHasChosenStatusUpdates(t *testing.T) {
-	assert.False(t, (&store.User{}).HasChosenStatusUpdates())
-	assert.True(t, (&store.User{Settings: store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption}}).HasChosenStatusUpdates())
-	assert.True(t, (&store.User{Settings: store.Settings{UpdateStatusFromOptions: store.DNDStatusOption}}).HasChosenStatusUpdates())
-	assert.True(t, (&store.User{Settings: store.Settings{UpdateStatus: true}}).HasChosenStatusUpdates(), "settings from older versions")
+func TestIsConfiguredForRuleStatusUpdates(t *testing.T) {
+	user := func(option string, legacy bool) *store.User {
+		return &store.User{Settings: store.Settings{UpdateStatusFromOptions: option, UpdateStatus: legacy}}
+	}
+	assert.True(t, user("", false).IsConfiguredForRuleStatusUpdates(), "never chose")
+	assert.True(t, user(store.RulesOnlyStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user(store.NotSetStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user(store.DNDStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user("", true).IsConfiguredForRuleStatusUpdates(), "settings from older versions")
+}
+
+func TestIsPluginBusyStatusWithoutStatusSetting(t *testing.T) {
+	user := &store.User{}
+	assert.False(t, user.IsPluginBusyStatus(model.StatusDnd), "nothing stored and nothing chosen to fall back to")
+	user.BusyStatus = model.StatusAway
+	assert.True(t, user.IsPluginBusyStatus(model.StatusAway))
+	assert.False(t, user.IsPluginBusyStatus(model.StatusDnd))
 }
