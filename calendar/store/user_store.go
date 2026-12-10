@@ -595,6 +595,12 @@ func (user *User) IsConfiguredForStatusUpdates() bool {
 	return false
 }
 
+// HasChosenStatusUpdates reports whether the user chose in the settings how to update their status
+// (Away, Do Not Disturb or don't set). The welcome flow does not ask it, so most users never choose.
+func (user *User) HasChosenStatusUpdates() bool {
+	return user.Settings.UpdateStatusFromOptions != "" || user.Settings.UpdateStatus
+}
+
 func (user *User) IsConfiguredForCustomStatusUpdates() bool {
 	return user.Settings.SetCustomStatus
 }
