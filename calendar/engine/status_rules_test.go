@@ -694,6 +694,7 @@ func syncStatusOnce(t *testing.T, rules []config.StatusRule, user *store.User, c
 	})
 	s.EXPECT().StoreUser(gomock.Any()).Return(nil).AnyTimes()
 	s.EXPECT().StoreUserActiveEvents(user.MattermostUserID, gomock.Any()).Return(nil).AnyTimes()
+	s.EXPECT().ClearUserBusyPeriod(user.MattermostUserID).Return(nil).AnyTimes()
 
 	views := []*remote.ViewCalendarResponse{{RemoteUserID: user.Remote.ID, Events: events}}
 	_, _, _, err := m.setUserStatuses([]*store.User{user}, views)

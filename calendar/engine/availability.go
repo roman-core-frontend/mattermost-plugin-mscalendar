@@ -802,21 +802,22 @@ func (m *mscalendar) updatesStatus(user *store.User) bool {
 	return hasStatusChangingRule(m.statusRules()) || user.BusyStatus != "" || len(user.ActiveEvents) > 0
 }
 
-// hasStatusChangingRule reports whether any rule sets a colored status.
+// hasStatusChangingRule reports whether any rule sets its own colored status (dnd or away).
 func hasStatusChangingRule(rules []config.StatusRule) bool {
 	for i := range rules {
-		if rules[i].ChangesStatus() {
+		if rules[i].StatusOverride() != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// filterRuleStatusEvents keeps only the events whose status rule sets a colored status.
+// filterRuleStatusEvents keeps only the events whose status rule sets its own colored status (dnd or away):
+// a rule without a status uses the one from the user's settings, which the user has not chosen.
 func filterRuleStatusEvents(events []*remote.Event, rules []config.StatusRule) []*remote.Event {
 	result := []*remote.Event{}
 	for _, e := range events {
-		if rule := statusRuleOf(rules, e); rule != nil && rule.ChangesStatus() {
+		if rule := statusRuleOf(rules, e); rule != nil && rule.StatusOverride() != "" {
 			result = append(result, e)
 		}
 	}
