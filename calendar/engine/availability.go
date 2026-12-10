@@ -115,7 +115,7 @@ func (m *mscalendar) retrieveUsersToSync(userIndex store.UserIndex, syncJobSumma
 		}
 
 		// If user does not have the proper features enabled, just go to the next one
-		if !(user.IsConfiguredForStatusUpdates() || user.IsConfiguredForCustomStatusUpdates() || user.Settings.ReceiveReminders) {
+		if !(updatesStatus(user, m.statusRules()) || user.IsConfiguredForCustomStatusUpdates() || user.Settings.ReceiveReminders) {
 			continue
 		}
 
@@ -242,9 +242,12 @@ func (m *mscalendar) deliverReminders(users []*store.User, calendarViews []*remo
 
 func (m *mscalendar) setUserStatuses(users []*store.User, calendarViews []*remote.ViewCalendarResponse) (string, int, int, error) {
 	numberOfLogs, numberOfUserStatusChange, numberOfUserErrorInStatusChange := 0, 0, 0
+	// The rules are read once, so that every user of this sync gets the same ones.
+	rules := m.statusRules()
+
 	toUpdate := []*store.User{}
 	for _, u := range users {
-		if u.IsConfiguredForStatusUpdates() || u.IsConfiguredForCustomStatusUpdates() {
+		if updatesStatus(u, rules) || u.IsConfiguredForCustomStatusUpdates() {
 			toUpdate = append(toUpdate, u)
 		}
 	}
@@ -267,9 +270,6 @@ func (m *mscalendar) setUserStatuses(users []*store.User, calendarViews []*remot
 	for _, s := range statuses {
 		statusMap[s.UserId] = s
 	}
-
-	// The rules are read once, so that every user of this sync gets the same ones.
-	rules := m.statusRules()
 
 	var res string
 	for _, view := range calendarViews {
@@ -298,8 +298,19 @@ func (m *mscalendar) setUserStatuses(users []*store.User, calendarViews []*remot
 		events := filterBusyAndAttendeeEvents(view.Events, rules)
 
 		var err error
-		if user.IsConfiguredForStatusUpdates() {
-			statusEvents := getMergedEvents(filterStatusChangingEvents(events, rules), rules)
+		coloredStatusChanged := false
+		if updatesStatus(user, rules) {
+			statusEvents := filterStatusChangingEvents(events, rules)
+			switch {
+			case user.IsConfiguredForStatusUpdates():
+			case user.IsConfiguredForRuleStatusUpdates():
+				// Only the events whose rule sets a status change it.
+				statusEvents = filterRuleStatusEvents(statusEvents, rules)
+			default:
+				// The user turned status updates off during a busy period of the plugin: only end it.
+				statusEvents = []*remote.Event{}
+			}
+			statusEvents = getMergedEvents(statusEvents, rules)
 			res, isStatusChanged, err = m.setStatusFromCalendarView(user, status, statusEvents, rules)
 			if err != nil {
 				if numberOfLogs < logTruncateLimit {
@@ -313,6 +324,7 @@ func (m *mscalendar) setUserStatuses(users []*store.User, calendarViews []*remot
 			if isStatusChanged {
 				numberOfUserStatusChange++
 			}
+			coloredStatusChanged = isStatusChanged
 		}
 
 		if user.IsConfiguredForCustomStatusUpdates() {
@@ -327,8 +339,8 @@ func (m *mscalendar) setUserStatuses(users []*store.User, calendarViews []*remot
 				numberOfUserErrorInStatusChange++
 			}
 
-			// Increment count only when we have not updated the status of the user from the options to have status change count per user.
-			if isStatusChanged && user.Settings.UpdateStatusFromOptions == store.NotSetStatusOption {
+			// Count each user once, whether the colored status, the custom status or both changed.
+			if isStatusChanged && !coloredStatusChanged {
 				numberOfUserStatusChange++
 			}
 		}
@@ -393,7 +405,7 @@ func (m *mscalendar) setCustomStatusFromCalendarView(user *store.User, events []
 func (m *mscalendar) setStatusFromCalendarView(user *store.User, status *model.Status, events []*remote.Event, rules []config.StatusRule) (string, bool, error) {
 	isStatusChanged := false
 	currentStatus := status.Status
-	if !user.IsConfiguredForStatusUpdates() {
+	if !updatesStatus(user, rules) {
 		return "No value set from options to update status", isStatusChanged, nil
 	}
 
@@ -408,6 +420,14 @@ func (m *mscalendar) setStatusFromCalendarView(user *store.User, status *model.S
 	}
 
 	if len(user.ActiveEvents) == 0 && len(events) == 0 {
+		if user.BusyStatus != "" {
+			// A busy status without active events is left over (e.g. a failed write): end the busy period,
+			// so that the user is not kept in the sync and the stale status is not mistaken for the plugin's.
+			if err := m.Store.ClearUserBusyPeriod(user.MattermostUserID); err != nil {
+				return "", isStatusChanged, errors.Wrapf(err, "error in clearing the busy period of user %s", user.MattermostUserID)
+			}
+			user.LastStatus, user.BusyStatus = "", ""
+		}
 		return "No events in local or remote. No status change.", isStatusChanged, nil
 	}
 
@@ -779,6 +799,43 @@ func statusRuleRank(rules []config.StatusRule, rule *config.StatusRule) int {
 		}
 	}
 	return len(rules)
+}
+
+// updatesStatus reports whether the plugin changes the colored status of the user: for all busy events,
+// or only for the events whose status rule sets a status (see IsConfiguredForRuleStatusUpdates).
+// A busy period the plugin started is followed to its end even if the settings or the rules changed meanwhile,
+// so that the previous status comes back. Otherwise a user who chose "Don't set status for me" is left alone.
+func updatesStatus(user *store.User, rules []config.StatusRule) bool {
+	if user.IsConfiguredForStatusUpdates() || user.BusyStatus != "" {
+		return true
+	}
+	if !user.IsConfiguredForRuleStatusUpdates() {
+		return false
+	}
+	// Active events without a busy status: a confirmation was sent, the period still has to be ended.
+	return hasStatusChangingRule(rules) || len(user.ActiveEvents) > 0
+}
+
+// hasStatusChangingRule reports whether any rule sets its own colored status (dnd or away).
+func hasStatusChangingRule(rules []config.StatusRule) bool {
+	for i := range rules {
+		if rules[i].StatusOverride() != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// filterRuleStatusEvents keeps only the events whose status rule sets its own colored status (dnd or away):
+// a rule without a status uses the one from the user's settings, which the user has not chosen.
+func filterRuleStatusEvents(events []*remote.Event, rules []config.StatusRule) []*remote.Event {
+	result := []*remote.Event{}
+	for _, e := range events {
+		if rule := statusRuleOf(rules, e); rule != nil && rule.StatusOverride() != "" {
+			result = append(result, e)
+		}
+	}
+	return result
 }
 
 func (m *mscalendar) statusRules() []config.StatusRule {

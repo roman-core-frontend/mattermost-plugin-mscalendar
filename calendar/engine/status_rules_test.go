@@ -675,3 +675,138 @@ func TestSetStatusFromCalendarViewAlreadyBusyStoreError(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, changed)
 }
+
+// syncStatusOnce runs the status sync for one user and returns the colored statuses set for them.
+func syncStatusOnce(t *testing.T, rules []config.StatusRule, user *store.User, current string, events ...*remote.Event) []string {
+	ctrl := gomock.NewController(t)
+	s := mock_store.NewMockStore(ctrl)
+	papi := mock_plugin_api.NewMockPluginAPI(ctrl)
+	m := &mscalendar{Env: Env{
+		Config:       &config.Config{StoredConfig: config.StoredConfig{ParsedStatusRules: rules}},
+		Dependencies: &Dependencies{Store: s, PluginAPI: papi},
+	}}
+
+	set := []string{}
+	papi.EXPECT().GetMattermostUserStatusesByIds([]string{user.MattermostUserID}).Return([]*model.Status{{UserId: user.MattermostUserID, Status: current}}, nil).AnyTimes()
+	papi.EXPECT().UpdateMattermostUserStatus(user.MattermostUserID, gomock.Any()).AnyTimes().DoAndReturn(func(_, status string) (*model.Status, error) {
+		set = append(set, status)
+		return nil, nil
+	})
+	s.EXPECT().StoreUser(gomock.Any()).Return(nil).AnyTimes()
+	s.EXPECT().StoreUserActiveEvents(user.MattermostUserID, gomock.Any()).Return(nil).AnyTimes()
+	s.EXPECT().ClearUserBusyPeriod(user.MattermostUserID).Return(nil).AnyTimes()
+
+	views := []*remote.ViewCalendarResponse{{RemoteUserID: user.Remote.ID, Events: events}}
+	_, _, _, err := m.setUserStatuses([]*store.User{user}, views)
+	require.NoError(t, err)
+	return set
+}
+
+func TestStatusRulesForUserWithoutStatusSetting(t *testing.T) {
+	rules := testStatusRules(t)
+	now := time.Now().UTC()
+	newUser := func(settings store.Settings) *store.User {
+		return &store.User{MattermostUserID: "user_mm_id", Remote: &remote.User{ID: "user_remote_id"}, Settings: settings}
+	}
+	ooo := func() *remote.Event {
+		e := eventAt("Out of office", "outOfOffice", now.Add(-time.Hour), now.Add(48*time.Hour))
+		e.IsOrganizer = true
+		return e
+	}
+	meeting := func() *remote.Event {
+		e := eventAt("Meeting", "default", now.Add(-time.Minute), now.Add(time.Hour))
+		e.Attendees = []*remote.Attendee{{}}
+		return e
+	}
+
+	t.Run("an event with a status rule sets its status", func(t *testing.T) {
+		// The welcome flow only asks about the custom status, so the status setting is usually empty.
+		user := newUser(store.Settings{SetCustomStatus: false})
+		assert.Equal(t, []string{model.StatusDnd}, syncStatusOnce(t, rules, user, model.StatusOnline, ooo()))
+		assert.Equal(t, model.StatusDnd, user.BusyStatus)
+	})
+
+	t.Run("a meeting without a status rule leaves the status alone", func(t *testing.T) {
+		user := newUser(store.Settings{})
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusOnline, meeting()))
+	})
+
+	t.Run("the status rule wins over a meeting in progress", func(t *testing.T) {
+		user := newUser(store.Settings{})
+		assert.Equal(t, []string{model.StatusDnd}, syncStatusOnce(t, rules, user, model.StatusOnline, ooo(), meeting()))
+	})
+
+	t.Run("the previous status comes back when the event is over", func(t *testing.T) {
+		user := newUser(store.Settings{})
+		user.BusyStatus = model.StatusDnd
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Equal(t, []string{model.StatusOnline}, syncStatusOnce(t, rules, user, model.StatusDnd))
+		assert.Empty(t, user.BusyStatus)
+	})
+
+	t.Run("the previous status comes back when the rules were removed during the event", func(t *testing.T) {
+		user := newUser(store.Settings{})
+		user.BusyStatus = model.StatusDnd
+		user.LastStatus = model.StatusAway
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Equal(t, []string{model.StatusAway}, syncStatusOnce(t, nil, user, model.StatusDnd, ooo()))
+	})
+
+	t.Run("a user who chose not to update the status is left alone", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption, SetCustomStatus: false})
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusOnline, ooo()))
+	})
+
+	t.Run("rules without a status do not change it", func(t *testing.T) {
+		emojiOnly, err := config.ParseStatusRules(`[{"event_type": "outOfOffice", "emoji": "palm_tree"}]`)
+		require.NoError(t, err)
+		assert.False(t, updatesStatus(newUser(store.Settings{}), emojiOnly))
+	})
+
+	t.Run("the rules-only option chosen in the settings sets the status of the rule", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.RulesOnlyStatusOption})
+		assert.Equal(t, []string{model.StatusDnd}, syncStatusOnce(t, rules, user, model.StatusOnline, ooo(), meeting()))
+	})
+
+	t.Run("turning status updates off during the event still brings the previous status back", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption})
+		user.BusyStatus = model.StatusDnd
+		user.LastStatus = model.StatusAway
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Equal(t, []string{model.StatusAway}, syncStatusOnce(t, rules, user, model.StatusDnd, ooo()))
+	})
+
+	t.Run("a busy status left without active events is cleared", func(t *testing.T) {
+		user := newUser(store.Settings{UpdateStatusFromOptions: store.NotSetStatusOption})
+		user.BusyStatus = model.StatusDnd
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusDnd))
+		assert.Empty(t, user.BusyStatus)
+		assert.False(t, updatesStatus(user, rules), "the user is no longer synced")
+	})
+
+	t.Run("a status set manually after an ignored confirmation is left alone", func(t *testing.T) {
+		// The confirmation was not answered, so the plugin did not store a busy status.
+		user := newUser(store.Settings{GetConfirmation: true})
+		user.ActiveEvents = []string{eventHash(ooo()), currentEventMarker + eventHash(ooo())}
+		assert.Empty(t, syncStatusOnce(t, rules, user, model.StatusDnd))
+	})
+}
+
+func TestIsConfiguredForRuleStatusUpdates(t *testing.T) {
+	user := func(option string, legacy bool) *store.User {
+		return &store.User{Settings: store.Settings{UpdateStatusFromOptions: option, UpdateStatus: legacy}}
+	}
+	assert.True(t, user("", false).IsConfiguredForRuleStatusUpdates(), "never chose")
+	assert.True(t, user(store.RulesOnlyStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user(store.NotSetStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user(store.DNDStatusOption, false).IsConfiguredForRuleStatusUpdates())
+	assert.False(t, user("", true).IsConfiguredForRuleStatusUpdates(), "settings from older versions")
+}
+
+func TestIsPluginBusyStatusWithoutStatusSetting(t *testing.T) {
+	user := &store.User{}
+	assert.False(t, user.IsPluginBusyStatus(model.StatusDnd), "nothing stored and nothing chosen to fall back to")
+	user.BusyStatus = model.StatusAway
+	assert.True(t, user.IsPluginBusyStatus(model.StatusAway))
+	assert.False(t, user.IsPluginBusyStatus(model.StatusDnd))
+}

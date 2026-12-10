@@ -73,6 +73,8 @@ func (s *pluginStore) GetSetting(userID, settingID string) (interface{}, error) 
 
 	switch settingID {
 	case UpdateStatusFromOptionsSettingID:
+		// Settings from older versions are shown as the option they map to.
+		user.IsConfiguredForStatusUpdates()
 		return user.Settings.UpdateStatusFromOptions, nil
 	case GetConfirmationSettingID:
 		return user.Settings.GetConfirmation, nil
